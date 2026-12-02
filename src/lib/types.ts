@@ -97,8 +97,16 @@ export interface CustomerPayment {
   id: string;
   mode: string;
   amount: number;
+  /** Links an Advance payment line to the advance that was already received. */
+  advanceId?: string;
+  /** Links to a legacy Customer Advance received as an opening entry. */
+  openingAdvanceId?: string;
   /** The day this money was actually received. Older records use the policy date. */
   receivedOn?: string;
+}
+
+export function isAdvancePayment(mode: string | undefined): boolean {
+  return String(mode || "").trim().toLowerCase() === "advance";
 }
 
 /** Insurance row — all customer/vehicle details typed by staff each time */
@@ -118,6 +126,8 @@ export interface Policy {
   /** Money we pay to the insurance company — not customer credit. */
   payment: number;
   expiryDate: string;
+  /** Renewal follow-up state shown on Clients / Renewal sheet. */
+  renewalStatus?: RenewalStatus;
   /** Extra we paid the company vs the customer bill (auto: max(0, payment − customer side)) */
   discount: number;
   payoutType: string;
@@ -144,6 +154,14 @@ export interface Policy {
   /** @deprecated use companyOfferPercent */
   companyOffer?: number;
   netPremium: number;
+  /** Split premium values; netPremium remains the combined legacy value. */
+  odNetPremium?: number;
+  tpNetPremium?: number;
+  /** Optional offer rate applied specifically to OD and TP premium. */
+  odOfferPercent?: number;
+  tpOfferPercent?: number;
+  /** Additional number captured on the insurance form. */
+  extraNumber?: string;
   pendingNotes: string;
   documents: DocumentMeta[];
   /** Values for Admin-added custom columns */
@@ -167,6 +185,14 @@ export type ProfitFields = Pick<
   | "insExtraPo"
 >;
 
+export function netPremiumTotal(
+  p: Pick<Policy, "netPremium" | "odNetPremium" | "tpNetPremium">,
+): number {
+  const od = p.odNetPremium || 0;
+  const tp = p.tpNetPremium || 0;
+  return od > 0 || tp > 0 ? roundMoney(od + tp) : p.netPremium || 0;
+}
+
 export function offerPercent(
   p: Pick<Policy, "companyOfferPercent" | "companyOffer">,
 ): number {
@@ -184,7 +210,7 @@ export function offerPercent(
  * Direct-profit path: company gives a rupee amount in Points (no net premium / %).
  */
 export function usesPointsProfit(p: ProfitFields): boolean {
-  const hasPercentOffer = (p.netPremium || 0) > 0 && offerPercent(p) > 0;
+  const hasPercentOffer = netPremiumTotal(p) > 0 && offerPercent(p) > 0;
   return !hasPercentOffer && (p.points || 0) > 0;
 }
 
@@ -204,17 +230,30 @@ export function roundMoney(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
-export function offerAmount(p: Pick<Policy, "netPremium" | "companyOfferPercent" | "companyOffer">): number {
-  return roundMoney(((p.netPremium || 0) * offerPercent(p)) / 100);
+export function offerAmount(p: Pick<Policy, "netPremium" | "odNetPremium" | "tpNetPremium" | "companyOfferPercent" | "companyOffer">): number {
+  const split = p as Pick<Policy, "odOfferPercent" | "tpOfferPercent">;
+  if ((split.odOfferPercent || 0) > 0 || (split.tpOfferPercent || 0) > 0) {
+    return roundMoney(
+      (((p.odNetPremium || 0) * (split.odOfferPercent || 0)) +
+        ((p.tpNetPremium || 0) * (split.tpOfferPercent || 0))) / 100,
+    );
+  }
+  return roundMoney((netPremiumTotal(p) * offerPercent(p)) / 100);
 }
 
 /** What the customer is supposed to pay us. */
 export function customerBill(
   p: Pick<Policy, "customerSidePayment" | "received" | "customerPayments">,
 ): number {
+  // When the payment split is present, the customer's bill is the cash
+  // collected plus the separately entered unpaid Credit amount. Credit must
+  // affect the discount calculation, but must not affect Ins Extra PO.
+  const split = p.customerPayments || [];
+  if (split.length) {
+    const splitTotal = paymentSum(split);
+    if (splitTotal > 0) return splitTotal;
+  }
   if ((p.customerSidePayment || 0) > 0) return p.customerSidePayment || 0;
-  const splitTotal = paymentSum(p.customerPayments);
-  if (splitTotal > 0) return splitTotal;
   return p.received || 0;
 }
 
@@ -328,6 +367,11 @@ export function blankPolicy(): Omit<Policy, "id" | "createdAt"> {
     insExtraPo: 0,
     companyOffer: 0,
     netPremium: 0,
+    odNetPremium: 0,
+    tpNetPremium: 0,
+    odOfferPercent: 0,
+    tpOfferPercent: 0,
+    extraNumber: "",
     pendingNotes: "",
     documents: [],
     customFields: {},
@@ -346,7 +390,22 @@ export interface PucEntry {
   createdAt: string;
 }
 
-export type ExpenseCategory = "house" | "office" | "puc";
+export interface Endorsement {
+  id: string;
+  date: string;
+  regNo: string;
+  variant: string;
+  oldOwner: string;
+  newOwner: string;
+  newOwnerNumber: string;
+  portal: string;
+  company: string;
+  charges: number;
+  status: string;
+  createdAt: string;
+}
+
+export type ExpenseCategory = "house" | "office" | "partner" | "puc";
 
 /** Shop expense entry — choose + or − vs total profit */
 export interface Expense {
@@ -362,7 +421,7 @@ export interface Expense {
 }
 
 export function expenseCategory(e: Pick<Expense, "category">): ExpenseCategory {
-  if (e.category === "house" || e.category === "puc") return e.category;
+  if (e.category === "house" || e.category === "partner" || e.category === "puc") return e.category;
   return "office";
 }
 
@@ -396,12 +455,48 @@ export interface OpeningEntry {
   createdAt: string;
 }
 
+export type LeadStatus = "New" | "Qualified" | "Won" | "Lost";
+export type RenewalStatus = "Renewed" | "Pending" | "Yet to";
+
+export interface Lead {
+  id: string;
+  regNo: string;
+  variant: string;
+  model: string;
+  rcOwner: string;
+  contactNo: string;
+  reference: string;
+  expiryDate: string;
+  remarks: string;
+  status: LeadStatus;
+  createdAt: string;
+}
+
+export interface Claim {
+  id: string;
+  description: string;
+  regNo: string;
+  model: string;
+  variant: string;
+  rcOwner: string;
+  contactNo: string;
+  accidentDate: string;
+  portal: string;
+  company: string;
+  policyExpiry: string;
+  claimRegistered: boolean;
+  claimSettled: boolean;
+  createdAt: string;
+}
+
 /** Advance collected before the insurance is entered. */
 export interface Advance {
   id: string;
   date: string;
   /** Label from Admin → Advance type, e.g. Insurance advance. */
   kind: string;
+  /** Customer name used when turning this advance into a policy. */
+  customerName?: string;
   regNo: string;
   phone: string;
   description: string;
@@ -414,6 +509,8 @@ export interface CashOpening {
   id: string;
   date: string;
   amount: number;
+  /** Signed arrears adjustment applied to this opening and its closing balance. */
+  arrears?: number;
   createdAt: string;
 }
 
@@ -442,6 +539,9 @@ export interface AppData {
   cashOpenings: CashOpening[];
   /** Investments and regular payouts added to the opening balance. */
   openingEntries: OpeningEntry[];
+  leads: Lead[];
+  claims: Claim[];
+  endorsements: Endorsement[];
   /** Insurance and endorsement advances. */
   advances: Advance[];
   masters: MastersMap;
@@ -451,6 +551,9 @@ export interface AppData {
   deletedPolicyIds?: string[];
   /** Built-in document slot names. Admin can rename Aadhaar to KYC and so on. */
   documentLabels: Record<BuiltInDocType, string>;
+  /** Set when the user intentionally clears operational data. */
+  dataResetAt?: string;
 }
 
 export type BuiltInDocType = "rc" | "old_insurance" | "aadhaar" | "pan" | "fresh_policy";
+
