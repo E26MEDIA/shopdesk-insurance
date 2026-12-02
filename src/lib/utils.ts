@@ -20,12 +20,12 @@ export function dateKey(value?: string | null): string {
   return match ? match[1] : "";
 }
 
-/** Shop display format: ddmmyy, shown as dd/mm/yy. */
+/** Indian shop display format: DD/MM/YYYY. */
 export function formatDDMMYY(value?: string | null): string {
   const key = dateKey(value);
   if (!key) return "";
   const [year, month, day] = key.split("-");
-  return `${day}/${month}/${year.slice(2)}`;
+  return `${day}/${month}/${year}`;
 }
 
 export function inDateRange(
@@ -124,6 +124,7 @@ export const DEFAULT_MASTERS: MastersMap = {
     { id: "adv_puc", label: "PUC" },
     { id: "adv_old_portal_po", label: "Old Portal PO" },
     { id: "adv_customer", label: "Customer Advance" },
+    { id: "adv_arrears", label: "Arrears" },
   ],
 };
 
@@ -207,6 +208,9 @@ export function emptyData(): AppData {
     portalReceipts: [],
     cashOpenings: [],
     openingEntries: [],
+    leads: [],
+    claims: [],
+    endorsements: [],
     advances: [],
     masters: structuredClone(DEFAULT_MASTERS),
     formFields: structuredClone(DEFAULT_FORM_FIELDS),
@@ -216,3 +220,4 @@ export function emptyData(): AppData {
 }
 
 export const STORAGE_KEY = "insurance-shop-data-v3";
+
