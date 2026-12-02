@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Button,
   Field,
@@ -22,6 +23,7 @@ import { customerCredit, expenseCategory, isCreditPayment, roundMoney, type Expe
 import { advanceTypeLabel, dateKey, formatDDMMYY, formatINR, inDateRange, monthRange, todayISO } from "@/lib/utils";
 import { printPage } from "@/lib/persist";
 import { requireOfficeAdminPin } from "@/lib/persist";
+import { appConfirm } from "@/lib/appDialog";
 import { composeReportEmail, REPORT_EMAIL, reportMailBody, reportMailSubject } from "@/lib/reportEmail";
 import { ReportPrintLayout } from "@/components/PrintLayouts";
 
@@ -34,23 +36,37 @@ function spanFromDates(dates: string[], today: string): { from: string; to: stri
 }
 
 export default function ReportsPage() {
-  const { data, ready, addExpense, deleteExpense, setCashOpening, addOpeningEntry, deleteOpeningEntry, seedSampleData, resetDemo } = useStore();
+  const { data, ready, addExpense, deleteExpense, deleteAdvance, deletePuc, setCashOpening, addOpeningEntry, deleteOpeningEntry, seedSampleData, resetDemo } = useStore();
   const [openingKind, setOpeningKind] = useState<string>("investment");
-  const [openingSign, setOpeningSign] = useState<"+" | "-">("+");
+  const [openingBalanceAmount, setOpeningBalanceAmount] = useState("");
+  const [openingArrearsAmount, setOpeningArrearsAmount] = useState("");
+  const [arrearsSign, setArrearsSign] = useState<"+" | "-">("+");
+  const [showOpeningDetails, setShowOpeningDetails] = useState(true);
+  const [showInvestmentDetails, setShowInvestmentDetails] = useState(true);
   const [openingAmount, setOpeningAmount] = useState("");
   const [openingNote, setOpeningNote] = useState("");
-  const [openingDate, setOpeningDate] = useState<string | null>(null);
+  const [deductionAmount, setDeductionAmount] = useState("");
+  const [deductionNote, setDeductionNote] = useState("");
+  const [showDeductionDetails, setShowDeductionDetails] = useState(false);
   const today = todayISO();
   const [preset, setPreset] = useState<DateRangePreset>("all");
   const [customFrom, setCustomFrom] = useState<string | null>(null);
   const [customTo, setCustomTo] = useState<string | null>(null);
   const [showExpenses, setShowExpenses] = useState(false);
+  const [showCreditDetails, setShowCreditDetails] = useState(false);
+  const [expandedCreditId, setExpandedCreditId] = useState<string | null>(null);
+  const [showPucDetails, setShowPucDetails] = useState(false);
+  const [showArrearsDetails, setShowArrearsDetails] = useState(false);
+  const [showAdvanceDetails, setShowAdvanceDetails] = useState(false);
+  const [showAllCashHistory, setShowAllCashHistory] = useState(false);
+  const [selectedExpenseCategory, setSelectedExpenseCategory] = useState<"house" | "office" | "partner">("office");
   const detailsRef = useRef<HTMLDivElement>(null);
+  const expenseDetailsRef = useRef<HTMLDivElement>(null);
 
   const allDates = useMemo(
     () =>
       [
-        ...data.policies.map((p) => p.date),
+        ...data.policies.filter((p) => p.confirmed).map((p) => p.date),
         ...data.pucEntries.map((p) => p.date),
         ...(data.expenses || []).map((e) => e.date),
       ]
@@ -61,7 +77,98 @@ export default function ReportsPage() {
   const dataRange = useMemo(() => spanFromDates(allDates, today), [allDates, today]);
   const from = preset === "all" ? dataRange.from : customFrom || dataRange.from;
   const to = preset === "all" ? dataRange.to : customTo || dataRange.to;
-  const openingDay = openingDate || from;
+  const openingDay = today;
+  const savedOpening = (data.cashOpenings || []).find((entry) => dateKey(entry.date) === openingDay);
+  const outstandingCredits = useMemo(
+    () => data.policies
+      .filter((policy) => policy.confirmed && (!to || dateKey(policy.date) <= dateKey(to)) && customerCredit(policy) > 0)
+      .map((policy) => ({ policy, amount: customerCredit(policy) }))
+      .sort((a, b) => b.amount - a.amount),
+    [data.policies, to],
+  );
+  const cashHistory = useMemo(() => {
+    const days = new Set<string>();
+    (data.cashOpenings || []).forEach((entry) => days.add(dateKey(entry.date)));
+    (data.openingEntries || []).forEach((entry) => days.add(dateKey(entry.date)));
+    return [...days].filter(Boolean).sort().reverse().map((day) => ({
+      day,
+      opening: (data.cashOpenings || []).find((entry) => dateKey(entry.date) === day),
+      entries: (data.openingEntries || []).filter((entry) => dateKey(entry.date) === day && !(/customer\s*advance/i.test(entry.kind) || /advance/i.test(entry.description || "") || /^puc$/i.test(entry.kind))),
+    }));
+  }, [data.cashOpenings, data.openingEntries]);
+  const arrearsHistory = useMemo(
+    () => (data.cashOpenings || [])
+      .filter((entry) => inDateRange(entry.date, from, to) && Number(entry.arrears || 0) !== 0)
+      .sort((a, b) => dateKey(b.date).localeCompare(dateKey(a.date))),
+    [data.cashOpenings, from, to],
+  );
+
+  const pucProfitEntries = useMemo(() => {
+    const pucRows = (data.pucEntries || [])
+      .filter((entry) => inDateRange(entry.date, from, to))
+      .map((entry) => ({
+        id: `puc-${entry.id}`, rawId: entry.id, entryType: "puc" as const,
+        day: dateKey(entry.date),
+        source: "PUC Entry",
+        detail: entry.clientName || entry.regNo || entry.notes || "PUC income",
+        amount: entry.amount || 0,
+      }));
+    const openingRows = (data.openingEntries || [])
+      .filter((entry) => entry.kind.trim().toLowerCase() === "puc" && inDateRange(entry.date, from, to))
+      .map((entry) => ({
+        id: `opening-puc-${entry.id}`, rawId: entry.id, entryType: "opening" as const,
+        day: dateKey(entry.date),
+        source: "Opening PUC",
+        detail: entry.description || "PUC income",
+        amount: entry.amount || 0,
+      }));
+    return [...pucRows, ...openingRows].sort((a, b) => b.day.localeCompare(a.day) || a.source.localeCompare(b.source));
+  }, [data.pucEntries, data.openingEntries, from, to]);
+
+  const customerAdvanceEntries = useMemo(() => {
+    const advances = (data.advances || [])
+      .filter((entry) => (!to || dateKey(entry.date) <= dateKey(to)) && /customer|advance/i.test(entry.kind))
+      .map((entry) => {
+        const used = data.policies.reduce(
+          (sum, policy) => sum + (policy.customerPayments || [])
+            .filter((payment) => payment.advanceId === entry.id)
+            .reduce((total, payment) => total + (payment.amount || 0), 0),
+          0,
+        );
+        return {
+          id: `advance-${entry.id}`,
+          rawId: entry.id,
+          entryType: "advance" as const,
+          day: dateKey(entry.date),
+          person: entry.customerName || entry.description || entry.regNo || entry.phone || "Customer",
+          source: entry.kind,
+          amount: entry.amount || 0,
+          available: Math.max(0, (entry.amount || 0) - used),
+        };
+      });
+    const opening = (data.openingEntries || [])
+      .filter((entry) => (!to || dateKey(entry.date) <= dateKey(to)) && (/customer\s*advance/i.test(entry.kind) || /advance/i.test(entry.description || "")))
+      .map((entry) => {
+        const used = data.policies.reduce(
+          (sum, policy) => sum + (policy.customerPayments || [])
+            .filter((payment) => payment.openingAdvanceId === entry.id)
+            .reduce((total, payment) => total + (payment.amount || 0), 0),
+          0,
+        );
+        return { id: `opening-advance-${entry.id}`, rawId: entry.id, entryType: "opening" as const, day: dateKey(entry.date), person: entry.description || "Customer", source: "Customer Advance received", amount: entry.amount || 0, available: Math.max(0, (entry.amount || 0) - used) };
+      });
+    return [...advances, ...opening].sort((a, b) => b.day.localeCompare(a.day));
+  }, [data.advances, data.openingEntries, data.policies, to]);
+  const customerAdvanceTotal = useMemo(
+    () => roundMoney(customerAdvanceEntries.reduce((sum, entry) => sum + entry.amount, 0)),
+    [customerAdvanceEntries],
+  );
+  const doubleEntryTotal = useMemo(
+    () => roundMoney((data.openingEntries || [])
+      .filter((entry) => inDateRange(entry.date, from, to) && /^deduction$/i.test(entry.kind))
+      .reduce((sum, entry) => sum + Math.abs(entry.amount || 0), 0)),
+    [data.openingEntries, from, to],
+  );
 
   function applyPreset(next: DateRangePreset) {
     setPreset(next);
@@ -108,8 +215,14 @@ export default function ReportsPage() {
     });
   }
 
+  function openExpenseDetails(category: "house" | "office" | "partner") {
+    setSelectedExpenseCategory(category);
+    setShowExpenses(true);
+    requestAnimationFrame(() => expenseDetailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }
+
   const policies = useMemo(
-    () => data.policies.filter((p) => inDateRange(p.date, from, to)),
+    () => data.policies.filter((p) => p.confirmed && inDateRange(p.date, from, to)),
     [data.policies, from, to],
   );
   const puc = useMemo(
@@ -132,27 +245,18 @@ export default function ReportsPage() {
       }),
     [expenses],
   );
-  const openingDayCash = useMemo(() => cashPosition(data, openingDay, openingDay), [data, openingDay]);
-  const openingExtras = useMemo(
-    () =>
-      roundMoney(
-        (data.openingEntries || [])
-          .filter((entry) => dateKey(entry.date) === openingDay)
-          .reduce((sum, entry) => sum + (entry.amount || 0), 0) +
-          (data.advances || [])
-            .filter((entry) => dateKey(entry.date) === openingDay)
-            .reduce((sum, entry) => sum + (entry.amount || 0), 0),
-      ),
-    [data.openingEntries, data.advances, openingDay],
+  const partnerExpenses = useMemo(
+    () => expenses.filter((e) => expenseCategory(e) === "partner"),
+    [expenses],
   );
-
   const outsideRange = useMemo(() => {
-    return data.policies.filter((p) => !inDateRange(p.date, from, to)).length;
+    return data.policies.filter((p) => p.confirmed && !inDateRange(p.date, from, to)).length;
   }, [data.policies, from, to]);
 
   const summary = useMemo(() => {
     const cash = cashPosition(data, from, to);
     const portals = portalPoRows(data, to);
+    const portalPending = roundMoney(portals.reduce((sum, portal) => sum + portal.pending, 0));
     const rows = sheetRows({
       policies,
       expenses,
@@ -162,7 +266,10 @@ export default function ReportsPage() {
       opening: cash.opening,
       closing: cash.closing,
     });
-    const credit = policies.reduce((sum, policy) => sum + customerCredit(policy), 0);
+    const credit = roundMoney(outstandingCredits.reduce((sum, item) => sum + item.amount, 0));
+    const oldBalanceReceived = (data.openingEntries || [])
+      .filter((entry) => inDateRange(entry.date, from, to) && entry.kind.trim().toLowerCase() === "old portal po")
+      .reduce((sum, entry) => sum + (entry.amount || 0), 0);
     const paymentByMode = new Map<string, number>();
     for (const policy of policies) {
       const parts = (policy.customerPayments || []).filter(
@@ -187,9 +294,11 @@ export default function ReportsPage() {
       cash,
       rows,
       portals,
+      portalPending,
       companyTds: tdsByPortal(policies),
       totals: sheetTotals(rows),
       credit,
+      oldBalanceReceived: roundMoney(oldBalanceReceived),
       received: policies.reduce((sum, policy) => sum + (policy.received || 0), 0),
       paymentByMode: [...paymentByMode.entries()]
         .map(([mode, amount]) => ({ mode, amount }))
@@ -201,6 +310,12 @@ export default function ReportsPage() {
         }),
     };
   }, [data, policies, expenses, puc, from, to]);
+
+  useEffect(() => {
+    if (openingArrearsAmount === "") {
+      setArrearsSign((savedOpening?.arrears ?? summary.cash.arrears) < 0 ? "-" : "+");
+    }
+  }, [openingArrearsAmount, savedOpening, summary.cash.arrears]);
 
   if (!ready) return <p className="text-sm text-slate-600">Loading…</p>;
 
@@ -295,8 +410,12 @@ export default function ReportsPage() {
             <Button type="button" variant="secondary" onClick={() => seedSampleData()}>
               Add demo test data
             </Button>
-            <Button type="button" className="!bg-red-700 hover:!bg-red-800" onClick={() => resetDemo()}>
-              Delete all software data
+            <Button type="button" className="!bg-red-700 hover:!bg-red-800" onClick={async () => {
+              if (await appConfirm("Clear insurance, cash, expenses, clients and advances? Leads, claims, endorsements, admin lists and form settings will be kept.", { title: "Reset operational data" })) {
+                await resetDemo();
+              }
+            }}>
+              Reset operational data
             </Button>
           </div>
         }
@@ -325,81 +444,165 @@ export default function ReportsPage() {
 
       <Panel className="mb-6 border-emerald-200 bg-gradient-to-br from-white to-emerald-50/60">
         <div className="mb-4 flex items-center justify-between gap-3">
-          <div><h2 className="text-lg font-bold text-[#0f3d3e]">Cash flow</h2><p className="text-sm text-slate-600">Closing = opening + actual customer cash + PUC + portal receipts − company payments − expenses. Pending profit is not added to cash.</p></div>
+          <div><h2 className="text-lg font-bold text-[#0f3d3e]">Cash flow</h2><p className="text-sm text-slate-600">Closing = opening + arrears adjustment + actual customer cash + PUC income + portal receipts − company payments − partner share − expenses. Arrears is kept separate from opening balance.</p></div>
           <Button type="button" variant="secondary" className="!py-1.5 text-xs" onClick={() => { setShowExpenses(true); detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>View detailed</Button>
         </div>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-3">
           <Stat label="Opening balance" value={formatINR(summary.cash.opening)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
+          <Stat onClick={() => setShowArrearsDetails((value) => !value)} label="Arrears adjustment" value={formatINR(summary.cash.arrears)} valueClassName={summary.cash.arrears < 0 ? "text-red-800" : "text-amber-800"} className="border-amber-200 bg-amber-50" />
           <Stat label="Closing balance" value={formatINR(summary.cash.closing)} valueClassName="text-blue-800" className="border-blue-200 bg-blue-50" />
-          <Stat label="PUC profit" value={formatINR(summary.cash.pucIncome)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
-          <Stat label="Received profit" value={formatINR(summary.cash.receivedProfit)} valueClassName="text-emerald-800" className="border-emerald-200" />
-          <Stat label="Pending profit after TDS" value={formatINR(summary.cash.pendingProfit)} valueClassName="text-amber-800" className="border-amber-200" />
           <Stat label="Total profit" value={formatINR(summary.cash.totalProfit)} valueClassName="text-emerald-900" className="border-emerald-300" />
-          <Stat label="Customer advance" value={formatINR(summary.cash.advances)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
-          <Stat label="Portal PO received" value={formatINR(summary.cash.poReceived)} valueClassName="text-blue-800" className="border-blue-200 bg-blue-50" />
-          <Stat label="Shop expense" value={formatINR(summary.cash.office)} valueClassName="text-red-800" className="border-red-200" />
-          <Stat label="House expense" value={formatINR(summary.cash.house)} valueClassName="text-red-800" className="border-red-200" />
-          <Stat label="Paid to portal" value={formatINR(summary.cash.companyPay)} valueClassName="text-red-800" className="border-red-200" />
-          <Stat label="Other expense" value={formatINR(summary.cash.pucExpense)} valueClassName="text-red-800" className="border-red-200" />
-          <Stat label="Customer received" value={formatINR(summary.cash.customerReceived)} valueClassName="text-blue-800" className="border-blue-200 bg-blue-50" />
+          <Stat label="Ins Extra PO" value={formatINR(summary.cash.insExtra)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
+          <Stat onClick={() => setShowPucDetails((value) => !value)} label="PUC profit" value={formatINR(summary.cash.pucIncome)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
+          <Stat label="Total Discount" value={formatINR(summary.totals.discount)} valueClassName="text-amber-800" className="border-amber-200 bg-amber-50" />
+          <Stat label="Portal PO" value={formatINR(summary.cash.poReceived)} valueClassName="text-blue-800" className="border-blue-200 bg-blue-50" />
+          <Stat label="Portal PO pending" value={formatINR(summary.portalPending)} valueClassName="text-amber-800" className="border-amber-200 bg-amber-50" />
+          <Stat onClick={() => setShowAdvanceDetails((value) => !value)} label="Customer advance" value={formatINR(customerAdvanceTotal)} valueClassName="text-emerald-800" className="border-emerald-200 bg-emerald-50" />
+          <button type="button" onClick={() => setShowCreditDetails((value) => !value)} className="text-left">
+            <Stat label="Total outstanding credit" value={formatINR(summary.credit)} valueClassName="text-amber-800" className="border-amber-200 bg-amber-50" />
+          </button>
+          <Stat onClick={() => setShowDeductionDetails((value) => !value)} label="Total double entry" value={formatINR(doubleEntryTotal)} valueClassName="text-red-800" className="border-red-200 bg-red-50" hint="Tap to view deduction entries" />
+          <Stat onClick={() => openExpenseDetails("office")} label="Shop expense" value={formatINR(summary.cash.office)} valueClassName="text-red-800" className="border-red-200" hint="Tap to view or delete shop entries" />
+          <Stat onClick={() => openExpenseDetails("house")} label="House expense" value={formatINR(summary.cash.house)} valueClassName="text-red-800" className="border-red-200" hint="Tap to view or delete house entries" />
+          <Stat onClick={() => openExpenseDetails("partner")} label="Partner share" value={formatINR(-Math.abs(summary.cash.partner))} valueClassName="text-red-800" className="border-red-200" hint="Tap to view or delete partner entries" />
         </div>
+        {showCreditDetails ? (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="font-semibold text-amber-950">Outstanding credit by customer</h3>
+              <span className="text-xs text-amber-900">{outstandingCredits.length} customer{outstandingCredits.length === 1 ? "" : "s"}</span>
+            </div>
+            {outstandingCredits.length ? (
+              <div className="divide-y divide-amber-200 rounded border border-amber-200 bg-white">
+                {outstandingCredits.map(({ policy, amount }) => (
+                    <div key={policy.id} className="px-3 py-2 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button type="button" className="font-semibold text-[#0f3d3e] underline" onClick={() => setExpandedCreditId((current) => current === policy.id ? null : policy.id)}>{policy.clientName || "Unnamed customer"}</button>
+                      <span className="ml-2 text-slate-600">{policy.regNo || "No vehicle"}</span>
+                      <span className="font-semibold text-red-800">{formatINR(amount)} pending</span>
+                    </div>
+                    {expandedCreditId === policy.id ? (
+                      <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2">
+                        <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">Payment history</p>
+                        {(policy.customerPayments || []).length ? (
+                          <div className="space-y-1 text-xs text-slate-700">
+                            {policy.customerPayments.map((payment) => (
+                              <div key={payment.id} className="flex items-center justify-between gap-3">
+                                <span>{payment.mode} · {formatDDMMYY(payment.receivedOn || policy.date)}</span>
+                                <span className={isCreditPayment(payment.mode) ? "font-semibold text-red-700" : "font-semibold text-emerald-700"}>{formatINR(payment.amount)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : <p className="text-xs text-slate-500">No installment payments recorded.</p>}
+                        <Link href={`/insurance/${policy.id}`} className="mt-2 inline-block text-xs font-medium text-[#0f3d3e] underline">Open policy to add credit installment</Link>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : <p className="text-sm text-amber-900">No outstanding customer credit in this date range.</p>}
+          </div>
+        ) : null}
+        {showPucDetails ? (
+          <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-emerald-950">PUC profit entries</h3>
+              <span className="text-xs text-emerald-900">{pucProfitEntries.length} entr{pucProfitEntries.length === 1 ? "y" : "ies"}</span>
+            </div>
+            {pucProfitEntries.length ? (
+              <div className="divide-y divide-emerald-100 rounded-lg border border-emerald-200 bg-white">
+                {pucProfitEntries.map(({ id, rawId, entryType, day, source, detail, amount }) => (
+                  <div key={id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                    <span className="text-slate-700"><span className="font-medium">{formatDDMMYY(day)}</span><span className="ml-2 text-xs text-slate-500">{source} · {detail}</span></span>
+                    <span className="flex items-center gap-3"><span className="font-semibold text-emerald-800">{formatINR(amount)}</span><button type="button" className="text-xs text-red-700 underline" onClick={() => void (async () => { if (await requireOfficeAdminPin("delete a PUC entry")) { if (entryType === "puc") deletePuc(rawId); else deleteOpeningEntry(rawId); } })()}>Delete</button></span>
+                  </div>
+                ))}
+              </div>
+            ) : <p className="text-sm text-emerald-900">No PUC profit in this date range.</p>}
+          </div>
+        ) : null}
+        {showAdvanceDetails ? (
+          <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-sky-950">Customer advance details</h3>
+              <span className="text-xs text-sky-900">{customerAdvanceEntries.length} entr{customerAdvanceEntries.length === 1 ? "y" : "ies"}</span>
+            </div>
+            {customerAdvanceEntries.length ? (
+              <div className="divide-y divide-sky-100 rounded-lg border border-sky-200 bg-white">
+                {customerAdvanceEntries.map(({ id, rawId, entryType, day, person, source, amount, available }) => (
+                  <div key={id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+                    <span className="text-slate-700"><span className="font-medium">{person}</span><span className="ml-2 text-xs text-slate-500">{formatDDMMYY(day)} · {source}</span></span>
+                    <span className="flex items-center gap-3"><span className="font-semibold text-sky-800">{formatINR(amount)}</span>{available > 0 ? <Link href={`/insurance/new?${entryType === "advance" ? "advanceId" : "openingAdvanceId"}=${encodeURIComponent(rawId)}&advanceAmount=${encodeURIComponent(String(available))}&advancePerson=${encodeURIComponent(person)}`} className="text-xs font-semibold text-[#0f3d3e] underline">Make insurance policy</Link> : null}<button type="button" className="text-xs text-red-700 underline" onClick={() => void (async () => { if (await requireOfficeAdminPin("delete a customer advance")) { if (entryType === "advance") deleteAdvance(rawId); else deleteOpeningEntry(rawId); } })()}>Delete</button></span>
+                  </div>
+                ))}
+              </div>
+            ) : <p className="text-sm text-sky-900">No customer advances in this date range.</p>}
+          </div>
+        ) : null}
+        {showArrearsDetails ? (
+          <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="font-semibold text-amber-950">Arrears adjustment details</h3>
+              <span className="text-xs text-amber-900">Opening balance adjustment</span>
+            </div>
+            <div className="space-y-2 rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm">
+              {arrearsHistory.length ? arrearsHistory.map((entry) => (
+                <div key={entry.id} className="flex items-center justify-between gap-3 border-b border-amber-100 pb-2 last:border-0 last:pb-0">
+                  <span className="text-slate-700">{formatDDMMYY(entry.date) || entry.date} · Opening balance {formatINR(entry.amount)}</span>
+                  <span className="font-semibold text-amber-800">{formatINR(entry.arrears || 0)}</span>
+                </div>
+              )) : <p className="text-slate-600">No arrears for these dates.</p>}
+              <p className="mt-1 text-xs text-slate-500">Each arrears adjustment applies only to its own date. Opening balance stays separate.</p>
+            </div>
+          </div>
+        ) : null}
         <p className="mt-4 rounded-lg border border-slate-200 bg-white/70 px-3 py-2 text-xs text-slate-600">
-          Cash movement: {formatINR(summary.cash.customerReceived)} customer cash + {formatINR(summary.cash.pucIncome)} PUC + {formatINR(summary.cash.poReceived)} portal receipts − {formatINR(summary.cash.companyPay)} paid to company − {formatINR(Math.abs(summary.cash.house + summary.cash.office + summary.cash.pucExpense))} expenses.
+          Cash movement: {formatINR(summary.cash.customerReceived)} customer cash + {formatINR(summary.cash.pucIncome)} PUC + {formatINR(summary.cash.poReceived)} portal receipts − {formatINR(summary.cash.companyPay)} paid to company − {formatINR(Math.abs(summary.cash.partner))} partner share − {formatINR(Math.abs(summary.cash.house + summary.cash.office + summary.cash.pucExpense))} expenses.
         </p>
       </Panel>
 
       <div ref={detailsRef}><Panel className="mb-6">
-        <h2 className="mb-1 text-base font-semibold">Opening balance</h2>
+        <h2 className="mb-1 text-base font-semibold">Opening balance and investments</h2>
         <p className="mb-3 text-sm text-slate-600">
-          Pick the opening date here. Investments, payouts and advances received on that date are added to the amount. Tomorrow carries the closing unless you set a new opening.
+          Opening balance is saved for this date and can be corrected anytime. Saving today’s opening switches the cash-flow cards to Today so the change is visible. Today’s effective closing automatically becomes tomorrow’s opening; arrears applies only to the date where it is entered.
         </p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Opening date">
-            <Input
-              type="date"
-              value={openingDay}
-              onChange={(e) => {
-                if (e.target.value) setOpeningDate(e.target.value);
-              }}
-            />
-          </Field>
-          <Field label={`Opening amount · ${formatDDMMYY(openingDay) || openingDay}`}>
-            <DecimalInput
-              value={roundMoney(openingDayCash.opening - openingExtras)}
-              maxDecimals={2}
-              onValue={(amount) => setCashOpening(openingDay, amount)}
-            />
-          </Field>
-          <div className="flex items-end">
-            <Button type="button" onClick={() => setCashOpening(openingDay, roundMoney(openingDayCash.opening - openingExtras))}>
-              Save opening balance
-            </Button>
+        <button type="button" className="mb-3 flex w-full items-center justify-between border-b border-slate-200 pb-2 text-left font-semibold" onClick={() => setShowOpeningDetails((value) => !value)}><span>Opening balance · {formatDDMMYY(openingDay) || openingDay}</span><span>{showOpeningDetails ? "−" : "+"}</span></button>
+        {showOpeningDetails ? <div className="mb-4 grid grid-cols-1 items-end gap-3 border-b border-slate-200 pb-4 sm:grid-cols-2">
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1"><Field label="Amount">
+              <Input className="w-full" inputMode="decimal" value={openingBalanceAmount !== "" ? openingBalanceAmount : String(savedOpening?.amount || summary.cash.opening)} onChange={(e) => setOpeningBalanceAmount(e.target.value.replace(/[^\d.]/g, ""))} placeholder="0" />
+            </Field></div>
+              <Button type="button" onClick={() => { const raw = openingBalanceAmount !== "" ? openingBalanceAmount : String(savedOpening?.amount ?? ""); const amount = Number(raw); if (!Number.isFinite(amount) || amount < 0) return; setCashOpening(openingDay, amount); setOpeningBalanceAmount(String(amount)); applyPreset("today"); }}> {savedOpening ? "Update opening balance" : "Save opening balance"}</Button>
           </div>
-        </div>
-        {openingExtras > 0 ? (
-          <p className="mt-2 text-sm text-slate-700">
-            Opening used {formatINR(openingDayCash.opening)} = {formatINR(roundMoney(openingDayCash.opening - openingExtras))} + {formatINR(openingExtras)} investments, payouts and advances.
-          </p>
-        ) : null}
-        <div className="mt-4 border-t border-slate-100 pt-4">
-          <p className="mb-2 text-sm font-medium text-slate-800">Investments and regular payouts</p>
+          <div className="flex items-end gap-2">
+            <Field label="Arrears sign">
+              <Select className="w-20" value={arrearsSign} onChange={(e) => setArrearsSign(e.target.value as "+" | "-")}>
+                <option value="+">+</option>
+                <option value="-">−</option>
+              </Select>
+            </Field>
+            <div className="min-w-0 flex-1"><Field label="Arrears amount">
+            <Input className="w-full" inputMode="decimal" value={openingArrearsAmount !== "" ? openingArrearsAmount : String(Math.abs(savedOpening?.arrears ?? summary.cash.arrears))} onChange={(e) => setOpeningArrearsAmount(e.target.value.replace(/[^\d.]/g, ""))} placeholder="500" />
+            </Field></div>
+            <Button type="button" onClick={() => { const arrearsRaw = openingArrearsAmount !== "" ? openingArrearsAmount : String(Math.abs(savedOpening?.arrears ?? summary.cash.arrears)); const amount = Number(arrearsRaw); const arrears = (arrearsSign === "-" ? -1 : 1) * amount; if (!Number.isFinite(amount)) return; setCashOpening(openingDay, summary.cash.opening, arrears); setOpeningArrearsAmount(String(amount)); applyPreset("today"); }}> {savedOpening ? "Update arrears" : "Save arrears"}</Button>
+          </div>
+        </div> : null}
+        <div className="grid gap-4 md:grid-cols-2">
+        <div>
+          <button type="button" className="mb-2 flex w-full items-center justify-between text-left text-sm font-medium text-slate-800" onClick={() => setShowInvestmentDetails((value) => !value)}><span>Investments and regular payouts</span><span>{showInvestmentDetails ? "−" : "+"}</span></button>
+          {showInvestmentDetails ? <>
           <p className="mb-3 text-xs text-slate-600">
-            Each amount is added to the opening balance for {formatDDMMYY(openingDay) || openingDay}. Advances received on this date are added too.
+            Investments and receipts are added; Deduction (−) entries are subtracted from that day’s closing balance for {formatDDMMYY(openingDay) || openingDay}.
           </p>
           <div className="mb-3 flex flex-wrap items-end gap-2">
             <Field label="Type">
               <Select value={openingKind} onChange={(e) => setOpeningKind(e.target.value)}>
                 <option value="investment">Investment</option>
                 <option value="payout">Payout received</option>
-                {(data.masters.advanceTypes || []).map((item) => (
-                  <option key={item.id} value={item.label}>{item.label}</option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Direction">
-              <Select value={openingSign} onChange={(e) => setOpeningSign(e.target.value as "+" | "-")}>
-                <option value="+">+ Add</option>
-                <option value="-">− Deduct</option>
+                <option value="Customer Advance">Customer Advance received</option>
+                <option value="PUC">PUC</option>
+                <option value="Old credit received">Old credit received</option>
+                <option value="Arrears">Arrears</option>
               </Select>
             </Field>
             <Field label="Amount">
@@ -425,7 +628,7 @@ export default function ReportsPage() {
                 addOpeningEntry({
                   date: openingDay,
                   kind: openingKind,
-                  amount: openingSign === "+" ? amount : -amount,
+                  amount,
                   description: openingNote,
                 });
                 setOpeningAmount("");
@@ -447,11 +650,11 @@ export default function ReportsPage() {
                   </li>
                 ))}
               {(data.openingEntries || [])
-                .filter((entry) => dateKey(entry.date) === openingDay)
+                .filter((entry) => dateKey(entry.date) === openingDay && !(/customer\s*advance/i.test(entry.kind) || /advance/i.test(entry.description || "") || /^puc$/i.test(entry.kind) || /^deduction$/i.test(entry.kind)))
                 .map((entry) => (
                   <li key={entry.id} className="flex items-center justify-between gap-2">
                     <span>
-                      {entry.kind === "investment" ? "Investment" : entry.kind === "payout" ? "Payout received" : entry.kind} · {formatINR(entry.amount)}
+                      {(["customer advance", "customer advance received"].includes(entry.kind.trim().toLowerCase()) || /\badvance\b|\badv\b/i.test(entry.description || "") ? "Customer Advance received" : entry.kind === "investment" ? "Investment" : entry.kind === "payout" ? "Payout received" : /^deduction$/i.test(entry.kind) ? "Deduction (−)" : entry.kind)} · {/^deduction$/i.test(entry.kind) ? "−" : ""}{formatINR(entry.amount)}
                       {entry.description ? ` · ${entry.description}` : ""}
                     </span>
                     <button type="button" className="text-xs text-red-700 underline" onClick={() => deleteOpeningEntry(entry.id)}>
@@ -463,7 +666,80 @@ export default function ReportsPage() {
           ) : (
             <p className="text-xs text-slate-500">No extra investments or payouts on this date.</p>
           )}
+          </> : null}
         </div>
+        <div className="rounded-lg border border-red-200 bg-red-50/40 p-3">
+          <div className="mb-2 flex items-center justify-between text-sm font-medium text-red-900">
+            <span>Double entry</span>
+            <button type="button" className="underline" onClick={() => setShowDeductionDetails((value) => !value)}>
+              {showDeductionDetails ? "Hide details" : "Show details"}
+            </button>
+          </div>
+          <p className="mb-3 text-xs text-red-800">
+            Every saved amount is deducted from the closing balance. You can add multiple entries.
+          </p>
+          <div className="flex flex-wrap items-end gap-2">
+            <Field label="Amount">
+              <Input
+                inputMode="decimal"
+                value={deductionAmount}
+                onChange={(e) => setDeductionAmount(e.target.value.replace(/[^\d.]/g, ""))}
+                placeholder="0"
+              />
+            </Field>
+            <Field label="Description">
+              <Input
+                value={deductionNote}
+                onChange={(e) => setDeductionNote(e.target.value.toUpperCase())}
+                placeholder="CASH DEDUCTION"
+              />
+            </Field>
+            <Button
+              type="button"
+              onClick={() => {
+                const amount = Number(deductionAmount) || 0;
+                if (amount <= 0) return;
+                addOpeningEntry({ date: openingDay, kind: "Deduction", amount, description: deductionNote });
+                setDeductionAmount("");
+                setDeductionNote("");
+              }}
+            >
+              Save deduction
+            </Button>
+          </div>
+          {showDeductionDetails && (data.openingEntries || []).filter((entry) => dateKey(entry.date) === openingDay && /^deduction$/i.test(entry.kind)).length ? (
+            <ul className="mt-3 space-y-1 text-sm text-red-900">
+              {(data.openingEntries || [])
+                .filter((entry) => dateKey(entry.date) === openingDay && /^deduction$/i.test(entry.kind))
+                .map((entry) => (
+                  <li key={entry.id} className="flex items-center justify-between gap-2">
+                    <span>−{formatINR(entry.amount)}{entry.description ? ` · ${entry.description}` : ""}</span>
+                    <button type="button" className="text-xs text-red-700 underline" onClick={() => deleteOpeningEntry(entry.id)}>Delete</button>
+                  </li>
+                ))}
+            </ul>
+          ) : showDeductionDetails ? <p className="mt-3 text-xs text-red-800">No deductions on this date.</p> : null}
+        </div>
+        </div>
+        {cashHistory.length > 1 ? (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+            <button type="button" className="flex w-full items-center justify-between text-left font-semibold text-[#0f3d3e]" onClick={() => setShowAllCashHistory((value) => !value)}>
+              <span>All days · opening balances and investments</span>
+              <span>{showAllCashHistory ? "−" : "+"}</span>
+            </button>
+            {showAllCashHistory ? (
+              <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {cashHistory.map(({ day, opening, entries }) => (
+                  <div key={day} className="rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+                    <p className="font-semibold text-[#0f3d3e]">{formatDDMMYY(day) || day}</p>
+                    {opening ? <><p className="mt-1 text-sm text-emerald-800">Opening balance · {formatINR(opening.amount)}</p><p className="text-sm text-amber-800">Arrears · {formatINR(opening.arrears ?? 0)}</p></> : null}
+                    {entries.length ? entries.map((entry) => <p key={entry.id} className="text-sm text-slate-700">{/^deduction$/i.test(entry.kind) ? "Deduction (−)" : entry.kind} · {/^deduction$/i.test(entry.kind) ? "−" : ""}{formatINR(entry.amount)}{entry.description ? ` · ${entry.description}` : ""}</p>) : <p className="text-xs text-slate-500">No investment entries</p>}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </Panel></div>
 
       {summary.count === 0 ? (
@@ -500,9 +776,10 @@ export default function ReportsPage() {
       ) : null}
 
       {showExpenses ? (
+        <div ref={expenseDetailsRef}>
         <Panel className="mb-6">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold">Expense details</h2>
+            <h2 className="text-base font-semibold">{selectedExpenseCategory === "office" ? "Shop expense details" : selectedExpenseCategory === "house" ? "House expense details" : "Partner share details"}</h2>
             <Button
               type="button"
               variant="secondary"
@@ -512,27 +789,34 @@ export default function ReportsPage() {
               Close
             </Button>
           </div>
-          <div className="grid gap-6 lg:grid-cols-2">
+          <div className="grid gap-6">
             <ExpenseList
-              title="House expenses"
-              items={houseExpenses}
-              onDelete={deleteExpense}
-            />
-            <ExpenseList
-              title="Office expenses"
-              items={officeExpenses}
+              title={selectedExpenseCategory === "office" ? "Shop expenses" : selectedExpenseCategory === "house" ? "House expenses" : "Partner share"}
+              items={selectedExpenseCategory === "office" ? officeExpenses : selectedExpenseCategory === "house" ? houseExpenses : partnerExpenses}
               onDelete={deleteExpense}
             />
           </div>
         </Panel>
+        </div>
       ) : null}
 
-      <div className="mb-6 grid gap-6 lg:grid-cols-2">
+      <div className="mb-6 grid gap-4 lg:grid-cols-3">
         <ExpenseForm
           category="house"
           title="House expense"
           hint="Home / personal costs (rent at house, groceries, family, etc.)."
           placeholder="House rent, groceries…"
+          onViewDetails={() => setShowExpenses(true)}
+          onSave={(input) => {
+            addExpense(input);
+            setShowExpenses(true);
+          }}
+        />
+        <ExpenseForm
+          category="partner"
+          title="Partner share"
+          hint="Partner payment deducted from cash flow."
+          placeholder="Partner share…"
           onViewDetails={() => setShowExpenses(true)}
           onSave={(input) => {
             addExpense(input);
@@ -719,7 +1003,6 @@ function ExpenseForm({
   const [expAmount, setExpAmount] = useState("");
   const [expDesc, setExpDesc] = useState("");
   const [expDate, setExpDate] = useState(today);
-  const [expSign, setExpSign] = useState<"+" | "-">("-");
 
   function saveExpense(e: React.FormEvent) {
     e.preventDefault();
@@ -728,13 +1011,12 @@ function ExpenseForm({
     onSave({
       date: expDate,
       amount,
-      sign: expSign,
+      sign: "-",
       description: expDesc.trim().toUpperCase(),
       category,
     });
     setExpAmount("");
     setExpDesc("");
-    setExpSign("-");
   }
 
   return (
@@ -750,15 +1032,6 @@ function ExpenseForm({
               if (e.target.value) setExpDate(e.target.value);
             }}
           />
-        </Field>
-        <Field label="Sign">
-          <Select
-            value={expSign}
-            onChange={(e) => setExpSign(e.target.value as "+" | "-")}
-          >
-            <option value="-">− Minus</option>
-            <option value="+">+ Add</option>
-          </Select>
         </Field>
         <Field label="Amount">
           <Input
@@ -790,3 +1063,4 @@ function ExpenseForm({
     </Panel>
   );
 }
+
