@@ -11,7 +11,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     locked: true,
-    order: 10,
+    order: 20,
   },
   {
     id: "f_phone",
@@ -20,7 +20,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "text",
     enabled: true,
     required: false,
-    order: 20,
+    order: 60,
   },
   {
     id: "f_contact",
@@ -29,7 +29,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "text",
     enabled: true,
     required: false,
-    order: 30,
+    order: 999,
   },
   {
     id: "f_regNo",
@@ -39,16 +39,16 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     locked: true,
-    order: 40,
+    order: 30,
   },
   {
     id: "f_rcNumber",
     key: "rcNumber",
-    label: "RC number",
+    label: "RC owner",
     type: "text",
     enabled: true,
     required: false,
-    order: 50,
+    order: 40,
   },
   {
     id: "f_date",
@@ -58,7 +58,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     locked: true,
-    order: 60,
+    order: 10,
   },
   {
     id: "f_expiryDate",
@@ -76,17 +76,17 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "text",
     enabled: true,
     required: false,
-    order: 80,
+    order: 999,
   },
   {
     id: "f_vehicleMode",
     key: "vehicleMode",
-    label: "Vehicle mode",
+    label: "Model",
     type: "select",
     enabled: true,
     required: false,
     masterType: "vehicleModes" as MasterType,
-    order: 90,
+    order: 80,
   },
   {
     id: "f_variant",
@@ -95,7 +95,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "text",
     enabled: true,
     required: false,
-    order: 100,
+    order: 90,
   },
   {
     id: "f_portal",
@@ -105,7 +105,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     masterType: "portals" as MasterType,
-    order: 110,
+    order: 100,
   },
   {
     id: "f_company",
@@ -115,7 +115,16 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     masterType: "companies" as MasterType,
-    order: 120,
+    order: 110,
+  },
+  {
+    id: "f_extraNumber",
+    key: "extraNumber",
+    label: "Extra number",
+    type: "text",
+    enabled: true,
+    required: false,
+    order: 115,
   },
   {
     id: "f_paymentMode",
@@ -125,7 +134,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     enabled: true,
     required: false,
     masterType: "paymentModes" as MasterType,
-    order: 130,
+    order: 999,
   },
   {
     id: "f_customerSidePayment",
@@ -134,7 +143,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "money",
     enabled: true,
     required: false,
-    order: 135,
+    order: 999,
   },
   {
     id: "f_received",
@@ -143,7 +152,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "money",
     enabled: true,
     required: false,
-    order: 140,
+    order: 120,
   },
   {
     id: "f_payment",
@@ -152,16 +161,25 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "money",
     enabled: true,
     required: false,
-    order: 150,
+    order: 130,
   },
   {
-    id: "f_netPremium",
-    key: "netPremium",
-    label: "Net premium (from company portal)",
+    id: "f_odNetPremium",
+    key: "odNetPremium",
+    label: "OD Net Premium",
     type: "money",
     enabled: true,
     required: false,
-    order: 160,
+    order: 150,
+  },
+  {
+    id: "f_tpNetPremium",
+    key: "tpNetPremium",
+    label: "TP Net Premium",
+    type: "money",
+    enabled: true,
+    required: false,
+    order: 151,
   },
   {
     id: "f_companyOfferPercent",
@@ -170,7 +188,25 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "percent",
     enabled: true,
     required: false,
-    order: 170,
+    order: 160,
+  },
+  {
+    id: "f_odOfferPercent",
+    key: "odOfferPercent",
+    label: "OD offer (%)",
+    type: "percent",
+    enabled: true,
+    required: false,
+    order: 151,
+  },
+  {
+    id: "f_tpOfferPercent",
+    key: "tpOfferPercent",
+    label: "TP offer (%)",
+    type: "percent",
+    enabled: true,
+    required: false,
+    order: 152,
   },
   {
     id: "f_tdsPercent",
@@ -179,7 +215,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "percent",
     enabled: true,
     required: false,
-    order: 175,
+    order: 140,
   },
   {
     id: "f_points",
@@ -188,7 +224,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "money",
     enabled: true,
     required: false,
-    order: 177,
+    order: 170,
   },
   {
     id: "f_insExtraPo",
@@ -197,7 +233,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "money",
     enabled: true,
     required: false,
-    order: 178,
+    order: 180,
   },
   {
     id: "f_pendingNotes",
@@ -206,7 +242,7 @@ export const DEFAULT_FORM_FIELDS: FormFieldDef[] = [
     type: "textarea",
     enabled: true,
     required: false,
-    order: 180,
+    order: 190,
   },
 ];
 
@@ -233,6 +269,9 @@ export function mergeFormFields(
     };
     if (d.key === "variant") {
       return { ...merged, type: "text", masterType: undefined };
+    }
+    if (d.key === "rcNumber") {
+      return { ...merged, label: "RC owner", type: "text", masterType: undefined };
     }
     if (d.key === "vehicleMode") {
       return { ...merged, type: "select", masterType: "vehicleModes" };
@@ -267,3 +306,4 @@ export function mergeFormFields(
 export function isCustomFieldKey(key: string): boolean {
   return key.startsWith("custom_");
 }
+
