@@ -24,9 +24,12 @@ import type {
   MasterItem,
   MasterType,
   Policy,
+  Lead,
   PortalReceipt,
   PucEntry,
   Vehicle,
+  Claim,
+  Endorsement,
 } from "./types";
 import { unionDeletedIds, withoutDeletedPolicies, hasExtraDeletedIds } from "./deletedRecords";
 import { heartbeatOffice, isOfflineDesktop, loadAppData, pollOfficeData, saveAppData } from "./persist";
@@ -57,9 +60,18 @@ type Store = {
   deleteAdjustment: (id: string) => void;
   addPortalReceipt: (input: Omit<PortalReceipt, "id" | "createdAt">) => PortalReceipt;
   deletePortalReceipt: (id: string) => void;
-  setCashOpening: (date: string, amount: number) => void;
+  setCashOpening: (date: string, amount: number, arrears?: number) => void;
   addOpeningEntry: (input: Omit<OpeningEntry, "id" | "createdAt">) => OpeningEntry;
   deleteOpeningEntry: (id: string) => void;
+  addLead: (input: Omit<Lead, "id" | "createdAt">) => Lead;
+  updateLead: (id: string, status: Lead["status"]) => void;
+  deleteLead: (id: string) => void;
+  addClaim: (input: Omit<Claim, "id" | "createdAt">) => Claim;
+  updateClaim: (id: string, patch: Partial<Claim>) => void;
+  deleteClaim: (id: string) => void;
+  addEndorsement: (input: Omit<Endorsement, "id" | "createdAt">) => Endorsement;
+  updateEndorsement: (id: string, patch: Partial<Endorsement>) => void;
+  deleteEndorsement: (id: string) => void;
   setDocumentLabel: (type: BuiltInDocType, label: string) => void;
   addAdvance: (input: Omit<Advance, "id" | "createdAt">) => Advance;
   deleteAdvance: (id: string) => void;
@@ -75,7 +87,7 @@ type Store = {
   removeFormField: (id: string) => void;
   moveFormField: (id: string, direction: "up" | "down") => void;
   seedSampleData: () => void;
-  resetDemo: () => void;
+  resetDemo: () => Promise<void>;
 };
 
 const StoreContext = createContext<Store | null>(null);
@@ -411,24 +423,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ...d,
           portalReceipts: (d.portalReceipts || []).filter((receipt) => receipt.id !== id),
         })),
-      setCashOpening: (date, amount) =>
+      setCashOpening: (date, amount, arrears) =>
         set((d) => {
           const day = dateKey(date);
           if (!day) return d;
-          const existing = (d.cashOpenings || []).find((item) => item.date === day);
+          const openings = d.cashOpenings || [];
+          const existing = openings.find((item) => dateKey(item.date) === day);
+          const safeAmount = Number.isFinite(amount) ? Math.max(0, amount) : 0;
+          const safeArrears = arrears === undefined
+            ? existing?.arrears || 0
+            : Number.isFinite(arrears) ? arrears : 0;
           const next: CashOpening = existing
-            ? { ...existing, amount }
+            ? { ...existing, date: day, amount: safeAmount, arrears: safeArrears }
             : {
                 id: uid("open"),
                 date: day,
-                amount,
+                amount: safeAmount,
+                arrears: safeArrears,
                 createdAt: new Date().toISOString(),
               };
           return {
             ...d,
-            cashOpenings: existing
-              ? (d.cashOpenings || []).map((item) => (item.date === day ? next : item))
-              : [...(d.cashOpenings || []), next],
+            // Keep exactly one editable opening balance per date. This also
+            // repairs older data that may contain duplicate rows for a day.
+            cashOpenings: [
+              ...openings.filter((item) => dateKey(item.date) !== day),
+              next,
+            ],
           };
         }),
       addOpeningEntry: (input) => {
@@ -447,6 +468,65 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ...d,
           openingEntries: (d.openingEntries || []).filter((entry) => entry.id !== id),
         })),
+      addLead: (input) => {
+        const lead: Lead = { ...input, id: uid("lead"), createdAt: new Date().toISOString() };
+        set((d) => ({ ...d, leads: [lead, ...(d.leads || [])] }));
+        return lead;
+      },
+      updateLead: (id, status) => set((d) => ({
+        ...d,
+        leads: (d.leads || []).map((lead) => (lead.id === id ? { ...lead, status } : lead)),
+      })),
+      deleteLead: (id) => set((d) => ({ ...d, leads: (d.leads || []).filter((lead) => lead.id !== id) })),
+      addClaim: (input) => {
+        const claim: Claim = {
+          ...input,
+          description: input.description.trim().toUpperCase(),
+          regNo: input.regNo.trim().toUpperCase(),
+          model: input.model.trim().toUpperCase(),
+          variant: input.variant.trim().toUpperCase(),
+          rcOwner: input.rcOwner.trim().toUpperCase(),
+          contactNo: input.contactNo.replace(/\D/g, "").slice(0, 10),
+          portal: input.portal.trim(),
+          company: input.company.trim(),
+          id: uid("claim"),
+          createdAt: new Date().toISOString(),
+        };
+        set((d) => ({ ...d, claims: [claim, ...(d.claims || [])] }));
+        return claim;
+      },
+      updateClaim: (id, patch) => set((d) => ({
+        ...d,
+        claims: (d.claims || []).map((claim) => (claim.id === id ? { ...claim, ...patch } : claim)),
+      })),
+      deleteClaim: (id) => set((d) => ({ ...d, claims: (d.claims || []).filter((claim) => claim.id !== id) })),
+      addEndorsement: (input) => {
+        const endorsement: Endorsement = {
+          ...input,
+          date: input.date || todayISO(),
+          regNo: input.regNo.trim().toUpperCase(),
+          variant: input.variant.trim().toUpperCase(),
+          oldOwner: input.oldOwner.trim().toUpperCase(),
+          newOwner: input.newOwner.trim().toUpperCase(),
+          newOwnerNumber: input.newOwnerNumber.replace(/\D/g, "").slice(0, 10),
+          portal: input.portal.trim(),
+          company: input.company.trim(),
+          status: input.status.trim() || "Pending",
+          charges: Number.isFinite(input.charges) ? input.charges : 0,
+          id: uid("endorsement"),
+          createdAt: new Date().toISOString(),
+        };
+        set((d) => ({ ...d, endorsements: [endorsement, ...(d.endorsements || [])] }));
+        return endorsement;
+      },
+      updateEndorsement: (id, patch) => set((d) => ({
+        ...d,
+        endorsements: (d.endorsements || []).map((entry) => entry.id === id ? { ...entry, ...patch } : entry),
+      })),
+      deleteEndorsement: (id) => set((d) => ({
+        ...d,
+        endorsements: (d.endorsements || []).filter((entry) => entry.id !== id),
+      })),
       setDocumentLabel: (type, label) => {
         const text = label.trim();
         if (!text) return;
@@ -462,6 +542,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       addAdvance: (input) => {
         const advance: Advance = {
           ...input,
+          customerName: input.customerName?.trim().toUpperCase() || "",
           regNo: input.regNo.trim().toUpperCase(),
           phone: input.phone.replace(/\D/g, "").slice(0, 10),
           description: input.description.trim().toUpperCase(),
@@ -720,17 +801,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           };
         });
       },
-      resetDemo: () => {
+      resetDemo: async () => {
         allowSaveRef.current = true;
-        const cleared = emptyData();
+        const current = dataRef.current;
+        const cleared: AppData = {
+          ...current,
+          clients: [],
+          vehicles: [],
+          policies: [],
+          pucEntries: [],
+          expenses: [],
+          adjustments: [],
+          portalReceipts: [],
+          cashOpenings: [],
+          openingEntries: [],
+          advances: [],
+          deletedPolicyIds: [
+            ...(current.deletedPolicyIds || []),
+            ...current.policies.map((policy) => policy.id),
+          ].filter((id, index, ids) => ids.indexOf(id) === index),
+          dataResetAt: new Date().toISOString(),
+        };
         dataRef.current = cleared;
+        skipNextSaveRef.current = true;
         setData(cleared);
-        // Force wipe even though guard blocks empty overwrite
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(cleared));
-        } catch {
-          /* ignore */
-        }
+        await saveAppData(cleared, { allowEmpty: true });
       },
     }),
     [data, ready, offlineDesktop, set, setAndSave],
@@ -746,3 +841,4 @@ export function useStore() {
   if (!ctx) throw new Error("useStore must be used inside StoreProvider");
   return ctx;
 }
+
