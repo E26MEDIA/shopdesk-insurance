@@ -88,7 +88,7 @@ export type ShopdeskBridge = {
     kind: string;
     date?: string;
     silent?: boolean;
-  }) => Promise<{ path: string; fileName: string; date: string }>;
+  }) => Promise<{ path?: string; fileName?: string; date?: string; cancelled?: boolean }>;
   saveExcelReport?: (payload: {
     content: string;
     kind: string;
@@ -96,7 +96,7 @@ export type ShopdeskBridge = {
     extension?: "xls" | "csv" | "xlsx";
     encoding?: "utf8" | "base64";
     silent?: boolean;
-  }) => Promise<{ path: string; fileName: string; date: string }>;
+  }) => Promise<{ path?: string; fileName?: string; date?: string; cancelled?: boolean }>;
   openReportsFolder: () => Promise<boolean>;
   composeEmail?: (payload: {
     to?: string;
@@ -591,6 +591,14 @@ function migrateParsed(raw: string | AppData | null): AppData {
               : 0;
         return {
           ...p,
+          odNetPremium:
+            typeof p.odNetPremium === "number"
+              ? p.odNetPremium
+              : typeof p.netPremium === "number"
+                ? p.netPremium
+                : 0,
+          tpNetPremium: typeof p.tpNetPremium === "number" ? p.tpNetPremium : 0,
+          extraNumber: String(p.extraNumber || ""),
           companyOfferPercent: pct,
           tdsPercent: typeof p.tdsPercent === "number" ? p.tdsPercent : 2,
           points: typeof p.points === "number" ? p.points : 0,
@@ -624,13 +632,46 @@ function migrateParsed(raw: string | AppData | null): AppData {
         ...opening,
         date: opening.date || "",
         amount: typeof opening.amount === "number" ? opening.amount : 0,
+        arrears: typeof opening.arrears === "number" ? opening.arrears : 0,
       })),
       openingEntries: (parsed.openingEntries || []).map((entry) => ({
         ...entry,
         date: entry.date || "",
-        kind: entry.kind === "payout" ? ("payout" as const) : ("investment" as const),
+        // Preserve every manual entry type across reloads. Older versions
+        // only restored investment/payout, which silently changed PUC,
+        // customer advance, old credit, and arrears entries after refresh.
+        kind: typeof entry.kind === "string" && entry.kind.trim() ? entry.kind : "investment",
         amount: typeof entry.amount === "number" ? entry.amount : 0,
         description: entry.description || "",
+      })),
+      leads: parsed.leads || [],
+      claims: (parsed.claims || []).map((claim) => ({
+        ...claim,
+        description: claim.description || "",
+        regNo: claim.regNo || "",
+        model: claim.model || "",
+        variant: claim.variant || "",
+        rcOwner: claim.rcOwner || "",
+        contactNo: claim.contactNo || "",
+        accidentDate: claim.accidentDate || "",
+        portal: claim.portal || "",
+        company: claim.company || "",
+        policyExpiry: claim.policyExpiry || "",
+        claimRegistered: Boolean(claim.claimRegistered),
+        claimSettled: Boolean(claim.claimSettled),
+      })),
+      endorsements: (parsed.endorsements || []).map((entry) => ({
+        ...entry,
+        date: entry.date || "",
+        regNo: entry.regNo || "",
+        variant: entry.variant || "",
+        oldOwner: entry.oldOwner || "",
+        newOwner: entry.newOwner || "",
+        newOwnerNumber: String(entry.newOwnerNumber || "").replace(/\D/g, "").slice(0, 10),
+        portal: entry.portal || "",
+        company: entry.company || "",
+        charges: typeof entry.charges === "number" ? entry.charges : 0,
+        status: entry.status || "Pending",
       })),
       advances: (parsed.advances || []).map((entry) => ({
         ...entry,
@@ -641,6 +682,7 @@ function migrateParsed(raw: string | AppData | null): AppData {
             : entry.kind === "insurance"
               ? "Insurance advance"
               : entry.kind || "Insurance advance",
+        customerName: entry.customerName || "",
         regNo: entry.regNo || "",
         phone: String(entry.phone || "").replace(/\D/g, "").slice(0, 10),
         description: entry.description || "",
@@ -675,7 +717,14 @@ async function localDesktopData(localStorageData: AppData): Promise<AppData> {
   if (!window.shopdesk) return localStorageData;
   const fromDisk = await withTimeout(window.shopdesk.loadData(), 2000, null);
   if (!fromDisk) return localStorageData;
-  return mergeAppData(emptyData(), localStorageData, migrateParsed(fromDisk));
+  const diskData = migrateParsed(fromDisk);
+  // Keep both copies during startup. Older desktop builds could save only one
+  // copy before closing, leaving data.json behind while localStorage contained
+  // newer entries (or the reverse). Replacing one copy with the other caused
+  // records to appear to vanish after reopening. A row-level merge recovers
+  // both copies, and loadAppData writes the merged result back to disk.
+  const merged = mergeAppData(diskData, localStorageData, diskData);
+  return recordCount(merged) > 0 ? merged : localStorageData;
 }
 
 async function migrateLocalDocumentsToOffice(data: AppData): Promise<void> {
@@ -725,12 +774,11 @@ export async function loadAppData(): Promise<AppData> {
       officeRevision = remote.revision;
       officeBaseData = remote.data;
       const localHasData = recordCount(local) > 0;
-      const shouldImportLocal = localHasData && (
-        recordCount(remote.data) === 0
-        || (isLoopbackOfficeUrl(officeUrl) && recordCount(local) > recordCount(remote.data))
-      );
-      if (shouldImportLocal) {
-        const merged = mergeAppData(remote.data, local, remote.data);
+      // The local desktop database is the durable copy for this computer.
+      // Merge it first so an older office snapshot cannot replace newly saved
+      // records merely because both snapshots have the same row count.
+      if (localHasData || recordCount(remote.data) > 0) {
+        const merged = mergeAppData(emptyData(), local, remote.data);
         if (!same(merged, remote.data)) {
           try {
             officeRevision = await putOfficeSnapshot(officeUrl, merged, remote.revision);
@@ -775,7 +823,7 @@ export async function loadAppData(): Promise<AppData> {
   return local;
 }
 
-export async function saveAppData(data: AppData): Promise<boolean> {
+export async function saveAppData(data: AppData, options: { allowEmpty?: boolean } = {}): Promise<boolean> {
   if (typeof window === "undefined") return false;
 
   // Never overwrite existing shop data with a blank wipe (load/save race)
@@ -794,7 +842,7 @@ export async function saveAppData(data: AppData): Promise<boolean> {
         existing.clients.length > 0 ||
         existing.pucEntries.length > 0 ||
         (existing.expenses || []).length > 0;
-      if (incomingEmpty && existingHasData) {
+      if (incomingEmpty && existingHasData && !options.allowEmpty) {
         return false;
       }
     }
@@ -806,6 +854,27 @@ export async function saveAppData(data: AppData): Promise<boolean> {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch {
     return false;
+  }
+
+  // Always write the desktop-local database before office synchronization.
+  // This keeps data available after restart even when the office server is
+  // offline, stale, or configured on another computer.
+  if (window.shopdesk) {
+    const localSlim: AppData = {
+      ...data,
+      policies: data.policies.map((p) => ({
+        ...p,
+        documents: (p.documents || []).map((d) => ({
+          ...d,
+          dataUrl: d.fileId ? undefined : d.dataUrl,
+        })),
+      })),
+    };
+    try {
+      await withTimeout(window.shopdesk.saveData(localSlim), 10000, false);
+    } catch {
+      /* Continue to office sync; localStorage remains a fallback. */
+    }
   }
 
   const officeUrl = getOfficeServerUrl();
@@ -844,24 +913,6 @@ export async function saveAppData(data: AppData): Promise<boolean> {
     return !officeError;
   }
 
-  if (!window.shopdesk) return true;
-
-  const slim: AppData = {
-    ...data,
-    policies: data.policies.map((p) => ({
-      ...p,
-      documents: (p.documents || []).map((d) => ({
-        ...d,
-        dataUrl: d.fileId ? undefined : d.dataUrl,
-      })),
-    })),
-  };
-
-  try {
-    await withTimeout(window.shopdesk.saveData(slim), 2000, false);
-  } catch {
-    /* ignore disk; browser copy already saved */
-  }
   return true;
 }
 
@@ -953,3 +1004,4 @@ export async function removeDocumentFile(fileId: string): Promise<void> {
   if (!window.shopdesk) return;
   await withTimeout(window.shopdesk.deleteDoc(fileId), 3000, true);
 }
+
