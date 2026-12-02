@@ -12,12 +12,15 @@ import {
   blankPolicy,
   CREDIT_MODE,
   collectedFromCustomer,
+  customerBill,
   customerCredit,
   autoInsExtraPo,
   extraPaidAmount,
   insExtraPoAmount,
   isCreditPayment,
+  isAdvancePayment,
   offerAmount,
+  netPremiumTotal,
   policyProfit,
   tdsAmount,
   totalProfitWithExtra,
@@ -30,7 +33,15 @@ import { documentLabel, formatINR, phoneDigits, phoneError, uid, vehicleNumberEr
 type FormState = Omit<Policy, "id" | "createdAt">;
 
 function cashPayments(parts: CustomerPayment[] | undefined): CustomerPayment[] {
-  return (parts || []).filter((item) => !isCreditPayment(item.mode));
+  return (parts || []).filter((item) => !isCreditPayment(item.mode) && !isAdvancePayment(item.mode));
+}
+
+function advancePayments(parts: CustomerPayment[] | undefined): CustomerPayment[] {
+  return (parts || []).filter((item) => isAdvancePayment(item.mode));
+}
+
+function advanceTotalOf(parts: CustomerPayment[] | undefined): number {
+  return advancePayments(parts).reduce((sum, item) => sum + (item.amount || 0), 0);
 }
 
 function creditPayment(parts: CustomerPayment[] | undefined): CustomerPayment | undefined {
@@ -47,7 +58,19 @@ function cashTotalOf(parts: CustomerPayment[] | undefined): number {
   return cashPayments(parts).reduce((sum, item) => sum + (item.amount || 0), 0);
 }
 
+// Ins Extra PO is based on the full customer agreement, including unpaid
+// Credit. Credit changes cash collection, but it does not change what the
+// customer agreed to pay us.
+function customerTotalForExtra(parts: CustomerPayment[] | undefined, fallback = 0): number {
+  return customerBill({
+    customerSidePayment: fallback,
+    received: cashTotalOf(parts),
+    customerPayments: parts || [],
+  });
+}
+
 function seedReceivedSplit(base: FormState): CustomerPayment[] {
+  const advances = advancePayments(base.customerPayments);
   const cash = cashPayments(base.customerPayments);
   const rows = cash.length
     ? cash
@@ -55,36 +78,30 @@ function seedReceivedSplit(base: FormState): CustomerPayment[] {
         {
           id: uid("pay"),
           mode:
-            base.paymentMode && !isCreditPayment(base.paymentMode)
+            base.paymentMode && !isCreditPayment(base.paymentMode) && !isAdvancePayment(base.paymentMode)
               ? base.paymentMode.split(" + ")[0] || "Cash"
               : "Cash",
           amount: base.received || 0,
         },
       ];
   const bill = base.customerSidePayment || 0;
-  const leftover = Math.max(0, bill - cashTotalOf(rows));
+  const leftover = Math.max(0, bill - advanceTotalOf(advances) - cashTotalOf(rows));
   const existingCredit = creditPayment(base.customerPayments);
   const creditAmount = existingCredit?.amount || leftover;
   if (creditAmount > 0) {
     return [
+      ...advances,
       ...rows,
-      { id: existingCredit?.id || uid("pay"), mode: CREDIT_MODE, amount: creditAmount },
+      { id: existingCredit?.id || uid("pay"), mode: CREDIT_MODE, amount: creditAmount, receivedOn: existingCredit?.receivedOn },
     ];
   }
-  return rows;
+  return [...advances, ...rows];
 }
 
 function withCreditLine(parts: CustomerPayment[], bill: number): CustomerPayment[] {
   const cash = cashPayments(parts);
-  const cashTotal = cashTotalOf(cash);
-  const existingCredit = creditPayment(parts);
-  const effectiveBill = bill > 0 ? bill : cashTotal + (existingCredit?.amount || 0);
-  const leftover = Math.max(0, effectiveBill - cashTotal);
-  if (leftover <= 0) return cash;
-  return [
-    ...cash,
-    { id: existingCredit?.id || uid("pay"), mode: CREDIT_MODE, amount: leftover },
-  ];
+  const credit = creditPayment(parts);
+  return credit?.amount ? [...cash, credit] : cash;
 }
 
 function getFieldValue(form: FormState, field: FormFieldDef): string {
@@ -110,28 +127,44 @@ export function PolicyForm({
   const { data, addPolicy, updatePolicy } = useStore();
   const savingRef = useRef(false);
   const insExtraManual = useRef(false);
+  const installmentIds = useRef(new Set<string>());
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<FormState>(() => {
     const base = initial || blankPolicy();
+    const legacyPremium = base.netPremium || 0;
+    const odNetPremium = base.odNetPremium || (!base.tpNetPremium ? legacyPremium : 0);
+    const tpNetPremium = base.tpNetPremium || 0;
     const pct =
       base.companyOfferPercent ||
       (base.companyOffer && base.companyOffer <= 100 ? base.companyOffer : 0) ||
       0;
     const payments = seedReceivedSplit(base);
-    const autoExtra = autoInsExtraPo(base.customerSidePayment || 0, base.payment || 0);
+    const autoExtra = autoInsExtraPo(customerTotalForExtra(payments, base.customerSidePayment || 0), base.payment || 0);
     const storedExtra = base.insExtraPo || 0;
     insExtraManual.current =
       storedExtra > 0 && (autoExtra === null || storedExtra !== autoExtra);
     return {
       ...base,
+      odNetPremium,
+      tpNetPremium,
+      odOfferPercent: base.odOfferPercent || pct,
+      tpOfferPercent: base.tpOfferPercent || pct,
+      netPremium: netPremiumTotal({ ...base, odNetPremium, tpNetPremium }),
+      extraNumber: base.extraNumber || "",
       companyOfferPercent: pct,
       confirmed: base.confirmed ?? false,
       customFields: { ...(base.customFields || {}) },
       customerPayments: payments,
+      customerSidePayment: customerBill({ ...base, customerPayments: payments }),
       received: cashTotalOf(payments),
-      insExtraPo: insExtraManual.current ? storedExtra : autoExtra ?? storedExtra,
+      insExtraPo: insExtraManual.current
+        ? storedExtra
+        : autoInsExtraPo(customerTotalForExtra(payments, base.customerSidePayment || 0), base.payment || 0) ?? storedExtra,
     };
   });
+  const [showCredit, setShowCredit] = useState(() =>
+    Boolean(creditPayment(initial?.customerPayments)?.amount),
+  );
 
   const fields = useMemo(
     () =>
@@ -139,9 +172,25 @@ export function PolicyForm({
         .filter(
           (f) =>
             f.enabled &&
-            !["paymentMode", "received", "customerSidePayment"].includes(f.key),
+            [
+              "date", "clientName", "regNo", "rcNumber", "phone", "expiryDate",
+              "vehicleMode", "variant", "portal", "company", "extraNumber", "received", "payment",
+              "tdsPercent", "odNetPremium", "odOfferPercent", "tpNetPremium", "tpOfferPercent", "companyOfferPercent", "points", "insExtraPo", "pendingNotes",
+            ].includes(f.key),
         )
-        .sort((a, b) => a.order - b.order),
+        .sort((a, b) => {
+          const order = [
+            "date", "clientName", "regNo", "rcNumber", "phone", "expiryDate",
+            "vehicleMode", "variant", "portal", "company", "extraNumber", "received", "payment",
+            "tdsPercent", "odNetPremium", "odOfferPercent", "tpNetPremium", "tpOfferPercent", "companyOfferPercent", "points", "insExtraPo", "pendingNotes",
+          ];
+          return order.indexOf(a.key) - order.indexOf(b.key);
+        })
+        .map((field) =>
+          field.key === "portal" || field.key === "company"
+            ? { ...field, type: "select" as const }
+            : field,
+        ),
     [data.formFields],
   );
 
@@ -175,6 +224,11 @@ export function PolicyForm({
       return;
     }
 
+    if (field.key === "extraNumber") {
+      setForm((f) => ({ ...f, extraNumber: phoneDigits(raw) }));
+      return;
+    }
+
     if (field.type === "text" || field.type === "textarea") {
       setForm((f) => ({ ...f, [field.key]: raw.toUpperCase() } as FormState));
       return;
@@ -187,6 +241,9 @@ export function PolicyForm({
       if (field.key === "payment") insExtraManual.current = false;
       setForm((f) => {
         const next = { ...f, [field.key]: num } as FormState;
+        if (field.key === "odNetPremium" || field.key === "tpNetPremium") {
+          next.netPremium = netPremiumTotal(next);
+        }
         if (field.key === "payment" && !insExtraManual.current) {
           const autoExtra = autoInsExtraPo(next.customerSidePayment || 0, next.payment || 0);
           if (autoExtra !== null) next.insExtraPo = autoExtra;
@@ -224,6 +281,13 @@ export function PolicyForm({
       void appAlert(phoneProblem, "Save insurance");
       return;
     }
+    const extraNumberProblem = form.extraNumber?.trim() ? phoneError(form.extraNumber) : "";
+    if (extraNumberProblem) {
+      savingRef.current = false;
+      setSaving(false);
+      void appAlert(`Extra number: ${extraNumberProblem}`, "Save insurance");
+      return;
+    }
     for (const field of fields) {
       if (!field.required) continue;
       const val = getFieldValue(form, field).trim();
@@ -254,16 +318,16 @@ export function PolicyForm({
       );
       return;
     }
+    const advanceParts = advancePayments(form.customerPayments).filter((item) => item.amount > 0);
     const cashParts = cashPayments(form.customerPayments).filter(
       (item) => item.mode && item.amount > 0,
     );
     const cashTotal = cashParts.reduce((sum, item) => sum + item.amount, 0);
-    const namedCredit = creditPayment(form.customerPayments)?.amount || 0;
-    const billAmount =
-      form.customerSidePayment > 0
-        ? form.customerSidePayment
-        : cashTotal + namedCredit || form.received;
-    const nextParts = withCreditLine(cashParts, billAmount);
+    const billAmount = advanceParts.reduce((sum, item) => sum + item.amount, 0) + cashTotal;
+    const creditPart = creditPayment(form.customerPayments);
+    const nextParts = creditPart?.amount
+      ? [...advanceParts, ...cashParts, creditPart]
+      : [...advanceParts, ...cashParts];
     const receivedCash = cashTotalOf(nextParts);
     const payload: FormState = {
       ...form,
@@ -277,6 +341,10 @@ export function PolicyForm({
       portal: portalName,
       company: companyName,
       pendingNotes: form.pendingNotes.trim().toUpperCase(),
+      odNetPremium: form.odNetPremium || 0,
+      tpNetPremium: form.tpNetPremium || 0,
+      netPremium: netPremiumTotal(form),
+      extraNumber: (form.extraNumber || "").trim().toUpperCase(),
       discount: extraPaid,
       companyOffer: form.companyOfferPercent,
       customerSidePayment: billAmount,
@@ -402,7 +470,7 @@ export function PolicyForm({
             setForm((f) => {
               const next = { ...f, [field.key]: num } as FormState;
               if (field.key === "payment") {
-                const autoExtra = autoInsExtraPo(next.customerSidePayment || 0, num);
+          const autoExtra = autoInsExtraPo(customerTotalForExtra(next.customerPayments, next.customerSidePayment || 0), num);
                 if (autoExtra !== null) next.insExtraPo = autoExtra;
               }
               return next;
@@ -421,6 +489,8 @@ export function PolicyForm({
       control = (
         <Input
           required={field.required}
+          inputMode={field.key === "extraNumber" ? "numeric" : undefined}
+          maxLength={field.key === "extraNumber" ? 10 : undefined}
           value={value}
           onChange={(e) => setFieldValue(field, e.target.value)}
           placeholder={
@@ -436,10 +506,10 @@ export function PolicyForm({
         : field.key === "received" || field.key === "customerSidePayment"
           ? "rounded-md border border-green-700 p-2 text-green-950"
           : "";
-    const digits = field.key === "phone" ? phoneDigits(value) : "";
+    const digits = field.key === "phone" || field.key === "extraNumber" ? phoneDigits(value) : "";
     const fieldError =
-      field.key === "phone" && digits.length > 0 && digits.length !== 10
-        ? phoneError(value)
+      (field.key === "phone" || field.key === "extraNumber") && digits.length > 0 && digits.length !== 10
+        ? field.key === "extraNumber" ? `Extra number must be 10 digits. You entered ${digits.length}.` : phoneError(value)
         : field.key === "regNo" && value.trim()
           ? vehicleNumberError(value)
           : "";
@@ -454,18 +524,28 @@ export function PolicyForm({
     );
   }
 
-  function setCustomerPayments(next: CustomerPayment[], bill?: number) {
+  function setCustomerPayments(next: CustomerPayment[], bill?: number, preserveCustomerTotal = false) {
     setForm((f) => {
-      const nextBill = typeof bill === "number" ? bill : f.customerSidePayment;
+      const advances = advancePayments(f.customerPayments);
       const cash = cashPayments(next);
+      const existingCredit = creditPayment(f.customerPayments);
+      const nextBill = advanceTotalOf(advances) + cashTotalOf(cash);
       const rows = cash.length
         ? cash
         : [{ id: uid("pay"), mode: "Cash", amount: 0 }];
-      const synced = withCreditLine(rows, nextBill);
+      // Adding or editing a received-payment row must not remove the existing
+      // unpaid Credit row. Keep it attached until the user explicitly changes
+      // or removes the credit amount.
+      const fixedTotal = advanceTotalOf(advances) + cashTotalOf(f.customerPayments) + (existingCredit?.amount || 0);
+      const adjustedCredit = preserveCustomerTotal && fixedTotal > 0
+        ? Math.max(0, fixedTotal - nextBill)
+        : existingCredit?.amount || 0;
+      const synced = adjustedCredit > 0
+        ? [...advances, ...rows, { ...(existingCredit || { id: uid("pay"), mode: CREDIT_MODE }), amount: adjustedCredit, receivedOn: existingCredit?.receivedOn || f.date }]
+        : (existingCredit?.amount ? [...advances, ...rows] : [...advances, ...withCreditLine(rows, nextBill)]);
       let insExtraPo = f.insExtraPo;
-      if (typeof bill === "number") {
-        insExtraManual.current = false;
-        const autoExtra = autoInsExtraPo(nextBill, f.payment || 0);
+      if (!insExtraManual.current) {
+        const autoExtra = autoInsExtraPo(customerTotalForExtra(synced, nextBill), f.payment || 0);
         if (autoExtra !== null) insExtraPo = autoExtra;
       }
       return {
@@ -483,16 +563,36 @@ export function PolicyForm({
   }
 
   function setCreditAmount(amount: number) {
+    const advances = advancePayments(form.customerPayments);
     const cash = cashPayments(form.customerPayments);
     const existing = creditPayment(form.customerPayments);
     const next =
       amount > 0
-        ? [...cash, { id: existing?.id || uid("pay"), mode: CREDIT_MODE, amount }]
-        : cash;
+        ? [...advances, ...cash, { id: existing?.id || uid("pay"), mode: CREDIT_MODE, amount, receivedOn: existing?.receivedOn || form.date }]
+        : [...advances, ...cash];
+    setForm((f) => {
+      const customerTotal = advanceTotalOf(advances) + cashTotalOf(cash);
+      const autoExtra = !insExtraManual.current
+        ? autoInsExtraPo(customerTotalForExtra(next, customerTotal), f.payment || 0)
+        : null;
+      return {
+        ...f,
+        customerSidePayment: customerTotal,
+        customerPayments: next,
+        received: cashTotalOf(next),
+        insExtraPo: autoExtra === null ? f.insExtraPo : autoExtra,
+      };
+    });
+  }
+
+  function setCreditDate(receivedOn: string) {
+    const advances = advancePayments(form.customerPayments);
+    const cash = cashPayments(form.customerPayments);
+    const existing = creditPayment(form.customerPayments);
+    if (!existing) return;
     setForm((f) => ({
       ...f,
-      customerPayments: next,
-      received: cashTotalOf(next),
+      customerPayments: [...advances, ...cash, { ...existing, receivedOn }],
     }));
   }
 
@@ -501,6 +601,8 @@ export function PolicyForm({
       cashPayments(form.customerPayments).map((item) =>
         item.id === id ? { ...item, ...patch } : item,
       ),
+      undefined,
+      installmentIds.current.has(id),
     );
   }
 
@@ -510,6 +612,7 @@ export function PolicyForm({
   );
 
   const receivedRows = cashPayments(form.customerPayments);
+  const advanceRows = advancePayments(form.customerPayments);
   const creditRow = creditPayment(form.customerPayments);
 
   return (
@@ -537,49 +640,49 @@ export function PolicyForm({
           Green is money coming in. Yellow is money going out.
         </p>
 
-        {fields.filter((f) => f.order < 135).map(renderField)}
-
-        <div className="rounded-md border border-green-700 p-3 text-green-950 sm:col-span-2">
-          <p className="font-semibold text-green-950">Customer side payment <span className="text-xs font-medium">Incoming</span></p>
-          <p className="mb-3 text-xs text-slate-600">
-            Enter what the customer pays and what you pay the company. The difference is Ins Extra PO. Example: customer 970 and company 950 fills Ins Extra PO as 20. Type a different Ins Extra PO only if you need to.
-          </p>
-          <Field label="Customer side payment">
-            <Input
-              inputMode="decimal"
-              className="no-spin"
-              value={form.customerSidePayment || ""}
-              onChange={(e) =>
-                setCustomerSidePayment(Number(e.target.value.replace(/[^\d.]/g, "")) || 0)
-              }
-              placeholder="How much the customer has to pay"
-            />
-          </Field>
-        </div>
+        {fields.filter((f) => !["received", "payment"].includes(f.key) && !["tdsPercent", "odNetPremium", "odOfferPercent", "tpNetPremium", "tpOfferPercent", "companyOfferPercent", "points", "insExtraPo", "pendingNotes"].includes(f.key)).map(renderField)}
 
         <div className="rounded-md border border-green-700 p-3 text-sm text-green-950 sm:col-span-2">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="font-semibold text-green-950">Received from customer <span className="text-xs font-medium">Incoming</span></p>
-              <p className="text-xs text-slate-600">
-                Split only here: Cash, UPI, Card, then Credit as the unpaid add-on. Credit is highlighted in red.
+            <p className="text-xs text-slate-600">
+                Enter money actually received here. Credit is an unpaid customer balance, but it remains part of the total customer agreement used for Ins Extra PO.
               </p>
             </div>
-            <Button
-              type="button"
-              variant="secondary"
-              className="!py-1 text-xs"
-              onClick={() =>
-                setCustomerPayments([
-                  ...receivedRows,
-                  { id: uid("pay"), mode: "Cash", amount: 0, receivedOn: form.date },
-                ])
-              }
-            >
-              Add payment method
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                className="!py-1 text-xs"
+                onClick={() =>
+                  setCustomerPayments([
+                    ...receivedRows,
+                    { id: uid("pay"), mode: "Cash", amount: 0, receivedOn: form.date },
+                  ])
+                }
+              >
+                Add payment method
+              </Button>
+              {!showCredit ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="!py-1 text-xs"
+                  onClick={() => setShowCredit(true)}
+                >
+                  Add credit
+                </Button>
+              ) : null}
+            </div>
           </div>
           <div className="space-y-2">
+            {advanceRows.map((item) => (
+              <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-200 bg-sky-50 p-2 text-sm text-sky-950">
+                <span><strong>Advance received</strong> · {formatINR(item.amount)}{item.receivedOn ? ` · ${item.receivedOn}` : ""}</span>
+                <span className="text-xs font-medium">Already included in cash balance</span>
+              </div>
+            ))}
             {receivedRows.map((item) => (
               <div key={item.id} className="flex flex-wrap items-end gap-2 rounded-md bg-white p-2">
                 <Field label="Payment method">
@@ -619,54 +722,77 @@ export function PolicyForm({
                   type="button"
                   variant="secondary"
                   className="!py-1 text-xs"
-                  onClick={() =>
-                    setCustomerPayments(receivedRows.filter((payment) => payment.id !== item.id))
-                  }
+                  onClick={() => {
+                    const preserveTotal = installmentIds.current.has(item.id);
+                    installmentIds.current.delete(item.id);
+                    setCustomerPayments(
+                      receivedRows.filter((payment) => payment.id !== item.id),
+                      undefined,
+                      preserveTotal,
+                    );
+                  }}
                 >
                   Remove
                 </Button>
               </div>
             ))}
-            <div
+            {showCredit ? <div
               className={`flex flex-wrap items-end gap-2 rounded-md border p-2 ${
                 credit > 0 ? "border-red-300" : "border-slate-200"
               }`}
             >
               <Field label="Payment method">
-                <Input
-                  readOnly
-                  value="Credit"
-                  className={credit > 0 ? "border-red-300 font-semibold text-red-800" : "text-slate-700"}
-                />
+                <Input readOnly value="Credit" className={credit > 0 ? "border-red-300 font-semibold text-red-800" : "text-slate-700"} />
               </Field>
               <Field label="Amount">
                 <Input
                   inputMode="decimal"
                   className={`no-spin ${credit > 0 ? "border-red-300 font-semibold text-red-800" : ""}`}
                   value={creditRow?.amount || ""}
-                  onChange={(e) =>
-                    setCreditAmount(Number(e.target.value.replace(/[^\d.]/g, "")) || 0)
-                  }
-                  placeholder="Unpaid leftover"
+                  onChange={(e) => setCreditAmount(Number(e.target.value.replace(/[^\d.]/g, "")) || 0)}
+                  placeholder="Optional credit amount"
                 />
               </Field>
-              <p className={`max-w-xs pb-2 text-xs ${credit > 0 ? "font-semibold text-red-700" : "text-slate-500"}`}>
-                Credit add-on — leftover of customer side minus received. Highlighted in red.
-              </p>
-            </div>
+              <Field label="Credit date">
+                <Input type="date" value={creditRow?.receivedOn || form.date} onChange={(e) => setCreditDate(e.target.value || form.date)} />
+              </Field>
+              <Button
+                type="button"
+                variant="secondary"
+                className="!py-1 text-xs"
+                onClick={() => {
+                  const id = uid("pay");
+                  installmentIds.current.add(id);
+                  setCustomerPayments([
+                    ...receivedRows,
+                    { id, mode: "Cash", amount: 0, receivedOn: form.date },
+                  ], undefined, true);
+                }}
+              >
+                Add installment
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                className="!py-1 text-xs"
+                onClick={() => {
+                  setCreditAmount(0);
+                  setShowCredit(false);
+                }}
+              >
+                Remove credit
+              </Button>
+            </div> : null}
             <p className="text-sm text-[#0f3d3e]">
               Received: <strong>{formatINR(collected)}</strong>
-              {credit > 0 ? (
-                <>
-                  {" "}
-                  · <span className="font-semibold text-red-700">Credit: {formatINR(credit)}</span>
-                </>
-              ) : null}
+              {credit > 0 ? <> {" "}· <span className="font-semibold text-red-700">Credit: {formatINR(credit)}</span></> : null}
+              <> {" "}· <span className="font-semibold">Total: {formatINR(collected + credit)}</span></>
             </p>
           </div>
         </div>
 
-        {fields.filter((f) => f.order >= 135).map(renderField)}
+        {fields.filter((f) => f.key === "payment").map(renderField)}
+        {fields.filter((f) => ["tdsPercent", "odNetPremium", "odOfferPercent", "tpNetPremium", "tpOfferPercent", "companyOfferPercent", "points", "insExtraPo", "pendingNotes"].includes(f.key)).map(renderField)}
 
         <div className="space-y-1 rounded-md border border-slate-200 bg-white px-3 py-3 text-sm sm:col-span-2">
           <p className="rounded-md border border-emerald-300 px-2 py-1 font-semibold text-emerald-900">
@@ -744,3 +870,4 @@ export function PolicyForm({
     </form>
   );
 }
+
