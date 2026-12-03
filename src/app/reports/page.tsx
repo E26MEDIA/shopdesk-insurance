@@ -52,6 +52,7 @@ export default function ReportsPage() {
   const [preset, setPreset] = useState<DateRangePreset>("all");
   const [customFrom, setCustomFrom] = useState<string | null>(null);
   const [customTo, setCustomTo] = useState<string | null>(null);
+  const [openingDay, setOpeningDay] = useState(today);
   const [showExpenses, setShowExpenses] = useState(false);
   const [showCreditDetails, setShowCreditDetails] = useState(false);
   const [expandedCreditId, setExpandedCreditId] = useState<string | null>(null);
@@ -77,7 +78,6 @@ export default function ReportsPage() {
   const dataRange = useMemo(() => spanFromDates(allDates, today), [allDates, today]);
   const from = preset === "all" ? dataRange.from : customFrom || dataRange.from;
   const to = preset === "all" ? dataRange.to : customTo || dataRange.to;
-  const openingDay = today;
   const savedOpening = (data.cashOpenings || []).find((entry) => dateKey(entry.date) === openingDay);
   const outstandingCredits = useMemo(
     () => data.policies
@@ -213,6 +213,19 @@ export default function ReportsPage() {
       const currentFrom = prev || dataRange.from;
       return value < currentFrom ? value : currentFrom;
     });
+  }
+
+  function changeOpeningDay(value: string) {
+    if (!value) return;
+    setOpeningDay(value);
+    setOpeningBalanceAmount("");
+    setOpeningArrearsAmount("");
+  }
+
+  function showOpeningDay() {
+    setPreset("custom");
+    setCustomFrom(openingDay);
+    setCustomTo(openingDay);
   }
 
   function openExpenseDetails(category: "house" | "office" | "partner") {
@@ -564,15 +577,20 @@ export default function ReportsPage() {
       <div ref={detailsRef}><Panel className="mb-6">
         <h2 className="mb-1 text-base font-semibold">Opening balance and investments</h2>
         <p className="mb-3 text-sm text-slate-600">
-          Opening balance is saved for this date and can be corrected anytime. Saving today’s opening switches the cash-flow cards to Today so the change is visible. Today’s effective closing automatically becomes tomorrow’s opening; arrears applies only to the date where it is entered.
+          Opening balance is saved for the selected date and can be corrected anytime. The selected date’s effective closing automatically becomes the next day’s opening; arrears applies only to the date where it is entered.
         </p>
         <button type="button" className="mb-3 flex w-full items-center justify-between border-b border-slate-200 pb-2 text-left font-semibold" onClick={() => setShowOpeningDetails((value) => !value)}><span>Opening balance · {formatDDMMYY(openingDay) || openingDay}</span><span>{showOpeningDetails ? "−" : "+"}</span></button>
         {showOpeningDetails ? <div className="mb-4 grid grid-cols-1 items-end gap-3 border-b border-slate-200 pb-4 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Field label="Opening date">
+              <Input type="date" value={openingDay} onChange={(e) => changeOpeningDay(e.target.value)} />
+            </Field>
+          </div>
           <div className="flex items-end gap-2">
             <div className="min-w-0 flex-1"><Field label="Amount">
               <Input className="w-full" inputMode="decimal" value={openingBalanceAmount !== "" ? openingBalanceAmount : String(savedOpening?.amount || summary.cash.opening)} onChange={(e) => setOpeningBalanceAmount(e.target.value.replace(/[^\d.]/g, ""))} placeholder="0" />
             </Field></div>
-              <Button type="button" onClick={() => { const raw = openingBalanceAmount !== "" ? openingBalanceAmount : String(savedOpening?.amount ?? ""); const amount = Number(raw); if (!Number.isFinite(amount) || amount < 0) return; setCashOpening(openingDay, amount); setOpeningBalanceAmount(String(amount)); applyPreset("today"); }}> {savedOpening ? "Update opening balance" : "Save opening balance"}</Button>
+              <Button type="button" onClick={() => { const raw = openingBalanceAmount !== "" ? openingBalanceAmount : String(savedOpening?.amount ?? ""); const amount = Number(raw); if (!Number.isFinite(amount) || amount < 0) return; setCashOpening(openingDay, amount); setOpeningBalanceAmount(String(amount)); showOpeningDay(); }}> {savedOpening ? "Update opening balance" : "Save opening balance"}</Button>
           </div>
           <div className="flex items-end gap-2">
             <Field label="Arrears sign">
@@ -584,7 +602,7 @@ export default function ReportsPage() {
             <div className="min-w-0 flex-1"><Field label="Arrears amount">
             <Input className="w-full" inputMode="decimal" value={openingArrearsAmount !== "" ? openingArrearsAmount : String(Math.abs(savedOpening?.arrears ?? summary.cash.arrears))} onChange={(e) => setOpeningArrearsAmount(e.target.value.replace(/[^\d.]/g, ""))} placeholder="500" />
             </Field></div>
-            <Button type="button" onClick={() => { const arrearsRaw = openingArrearsAmount !== "" ? openingArrearsAmount : String(Math.abs(savedOpening?.arrears ?? summary.cash.arrears)); const amount = Number(arrearsRaw); const arrears = (arrearsSign === "-" ? -1 : 1) * amount; if (!Number.isFinite(amount)) return; setCashOpening(openingDay, summary.cash.opening, arrears); setOpeningArrearsAmount(String(amount)); applyPreset("today"); }}> {savedOpening ? "Update arrears" : "Save arrears"}</Button>
+            <Button type="button" onClick={() => { const arrearsRaw = openingArrearsAmount !== "" ? openingArrearsAmount : String(Math.abs(savedOpening?.arrears ?? summary.cash.arrears)); const amount = Number(arrearsRaw); const arrears = (arrearsSign === "-" ? -1 : 1) * amount; if (!Number.isFinite(amount)) return; setCashOpening(openingDay, summary.cash.opening, arrears); setOpeningArrearsAmount(String(amount)); showOpeningDay(); }}> {savedOpening ? "Update arrears" : "Save arrears"}</Button>
           </div>
         </div> : null}
         <div className="grid gap-4 md:grid-cols-2">
